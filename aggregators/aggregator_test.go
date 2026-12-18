@@ -167,7 +167,12 @@ func TestAggregateBatch(t *testing.T) {
 		},
 		{
 			Samples: map[string]apmmodel.Metric{
-				"events.processed.bytes": {Value: 131250},
+				// The batch is folded into one CombinedMetrics per
+				// (interval, partition) before it is written, so this counts
+				// the bytes merged into Pebble rather than the sum of the
+				// per-event CombinedMetrics sizes. For this 1000-event,
+				// single-service fixture that is 20029 instead of 131250.
+				"events.processed.bytes": {Value: 20029},
 			},
 			Labels: apmmodel.StringMap{
 				apmmodel.StringMapItem{Key: "id_key", Value: string(cmID[:])},
