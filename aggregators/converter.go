@@ -69,8 +69,15 @@ func getPartitionedMetricsBuilder(
 		p.combinedMetrics.ServiceMetrics = p.keyedServiceMetricsArray[:]
 	}
 	p.serviceAggregationKey = serviceAggregationKey
-	p.serviceHash = protohash.HashServiceAggregationKey(xxhash.Digest{}, &p.serviceAggregationKey)
 	p.partitions = partitions
+	if partitions == 1 {
+		// With one partition nothing is hashed into a partition. Reset the
+		// hash rather than leaving the previous event's value in the pooled
+		// builder.
+		p.serviceHash = xxhash.Digest{}
+	} else {
+		p.serviceHash = protohash.HashServiceAggregationKey(xxhash.Digest{}, &p.serviceAggregationKey)
+	}
 	return p
 }
 
@@ -118,9 +125,13 @@ func (p *partitionedMetricsBuilder) processEvent(e *modelpb.APMEvent) {
 func (p *partitionedMetricsBuilder) addTransactionMetrics(e *modelpb.APMEvent, count float64, duration time.Duration) {
 	var key aggregationpb.TransactionAggregationKey
 	setTransactionKey(e, &key)
-	hash := protohash.HashTransactionAggregationKey(p.serviceHash, &key)
 
-	mb := p.get(hash)
+	var mb *eventMetricsBuilder
+	if p.partitions == 1 {
+		mb = p.getPartition(0)
+	} else {
+		mb = p.get(protohash.HashTransactionAggregationKey(p.serviceHash, &key))
+	}
 	mb.transactionAggregationKey = key
 
 	hdr := hdrhistogram.New()
@@ -133,9 +144,13 @@ func (p *partitionedMetricsBuilder) addTransactionMetrics(e *modelpb.APMEvent, c
 func (p *partitionedMetricsBuilder) addServiceTransactionMetrics(e *modelpb.APMEvent, count float64, duration time.Duration) {
 	var key aggregationpb.ServiceTransactionAggregationKey
 	setServiceTransactionKey(e, &key)
-	hash := protohash.HashServiceTransactionAggregationKey(p.serviceHash, &key)
 
-	mb := p.get(hash)
+	var mb *eventMetricsBuilder
+	if p.partitions == 1 {
+		mb = p.getPartition(0)
+	} else {
+		mb = p.get(protohash.HashServiceTransactionAggregationKey(p.serviceHash, &key))
+	}
 	mb.serviceTransactionAggregationKey = key
 
 	if mb.transactionMetrics.Histogram == nil {
@@ -163,9 +178,13 @@ func (p *partitionedMetricsBuilder) addServiceTransactionMetrics(e *modelpb.APME
 func (p *partitionedMetricsBuilder) addDroppedSpanStatsMetrics(dss *modelpb.DroppedSpanStats, repCount float64) {
 	var key aggregationpb.SpanAggregationKey
 	setDroppedSpanStatsKey(dss, &key)
-	hash := protohash.HashSpanAggregationKey(p.serviceHash, &key)
 
-	mb := p.get(hash)
+	var mb *eventMetricsBuilder
+	if p.partitions == 1 {
+		mb = p.getPartition(0)
+	} else {
+		mb = p.get(protohash.HashSpanAggregationKey(p.serviceHash, &key))
+	}
 	i := len(mb.keyedSpanMetricsSlice)
 	if i == len(mb.keyedSpanMetricsArray) {
 		// No more capacity. The spec says that when 128 dropped span
@@ -184,9 +203,13 @@ func (p *partitionedMetricsBuilder) addDroppedSpanStatsMetrics(dss *modelpb.Drop
 func (p *partitionedMetricsBuilder) addSpanMetrics(e *modelpb.APMEvent, repCount float64) {
 	var key aggregationpb.SpanAggregationKey
 	setSpanKey(e, &key)
-	hash := protohash.HashSpanAggregationKey(p.serviceHash, &key)
 
-	mb := p.get(hash)
+	var mb *eventMetricsBuilder
+	if p.partitions == 1 {
+		mb = p.getPartition(0)
+	} else {
+		mb = p.get(protohash.HashSpanAggregationKey(p.serviceHash, &key))
+	}
 	i := len(mb.keyedSpanMetricsSlice)
 	mb.spanAggregationKey[i] = key
 	setSpanMetrics(e, repCount, &mb.spanMetrics[i])
@@ -199,11 +222,18 @@ func (p *partitionedMetricsBuilder) addServiceSummaryMetrics() {
 	// There are no actual metric values, we're just want to
 	// create documents for the dimensions, so we can build a
 	// list of services.
+	if p.partitions == 1 {
+		_ = p.getPartition(0)
+		return
+	}
 	_ = p.get(p.serviceHash)
 }
 
 func (p *partitionedMetricsBuilder) get(h xxhash.Digest) *eventMetricsBuilder {
-	partition := uint16(h.Sum64() % uint64(p.partitions))
+	return p.getPartition(uint16(h.Sum64() % uint64(p.partitions)))
+}
+
+func (p *partitionedMetricsBuilder) getPartition(partition uint16) *eventMetricsBuilder {
 	for _, mb := range p.builders {
 		if mb.partition == partition {
 			return mb
