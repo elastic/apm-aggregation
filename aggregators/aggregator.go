@@ -30,6 +30,29 @@ const (
 	aggregationTypeKey     = "aggregation_type"
 )
 
+const (
+	// Pebble starts a batch at 1KB and grows it by reallocating, and it
+	// returns a batch to its pool only if the buffer is at most 1MB. Every
+	// batch here is grown to dbCommitThresholdBytes, so with the defaults
+	// each batch is reallocated repeatedly on the way up and then dropped
+	// instead of reused.
+	//
+	// Start batches large enough to avoid most of that growth, and retain
+	// buffers above the commit threshold so they are pooled. The aggregator
+	// holds one pending batch plus any that are committing, so the retained
+	// memory is bounded by write concurrency.
+	batchInitialSizeBytes     = 1 << 20 // 1MB
+	batchMaxRetainedSizeBytes = 1 << 24 // 16MB
+)
+
+// newBatch returns a Pebble batch sized for the commit threshold.
+func (a *Aggregator) newBatch() *pebble.Batch {
+	return a.db.NewBatch(
+		pebble.WithInitialSizeBytes(batchInitialSizeBytes),
+		pebble.WithMaxRetainedSizeBytes(batchMaxRetainedSizeBytes),
+	)
+}
+
 var (
 	// ErrAggregatorClosed means that aggregator was closed when the
 	// method was called and thus cannot be processed further.
@@ -374,7 +397,7 @@ func (a *Aggregator) aggregate(
 	if a.batch == nil {
 		// Batch is backed by a sync pool. After each commit we will release the batch
 		// back to the pool by calling Batch#Close and subsequently acquire a new batch.
-		a.batch = a.db.NewBatch()
+		a.batch = a.newBatch()
 	}
 
 	op := a.batch.MergeDeferred(cmk.SizeBinary(), cm.SizeVT())
