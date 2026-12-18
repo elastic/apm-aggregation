@@ -45,6 +45,11 @@ type preAggregatedRecord struct {
 // again by combinedMetricsMerger when Pebble merges the record, which is
 // sound: overflow is itself a merge into the "_other" bucket, so folding a
 // subset first and merging the result yields the same aggregate.
+//
+// Every interval produces the same metrics under a different service key
+// timestamp whenever re-stamping cannot change the result; see restampable.
+// The base interval is therefore folded first and re-stamped for the rest,
+// falling back to folding each interval separately when it cannot be.
 func preAggregateBatch(
 	b *modelpb.Batch,
 	intervals []time.Duration,
@@ -55,151 +60,179 @@ func preAggregateBatch(
 		return nil, nil
 	}
 
-	var errs []error
-	records := make([]preAggregatedRecord, 0, len(intervals))
 	base := intervals[0]
+	records := make([]preAggregatedRecord, 0, len(intervals))
 
-	// A single event is always in one bucket and can never overflow, so every
-	// interval yields the same metrics under a different service key
-	// timestamp, and there is nothing to fold.
+	// A single event is one service in one bucket and cannot overflow, so it
+	// needs no merging at all: convert it once and re-stamp per interval.
 	if len(*b) == 1 && partitions == 1 {
-		e := (*b)[0]
-		baseTS := modelpb.ToTime(e.GetTimestamp()).Truncate(base)
-		err := EventToCombinedMetrics(e, CombinedMetricsKey{Interval: base}, partitions, func(
+		return preAggregateSingle((*b)[0], intervals, partitions, records)
+	}
+
+	folded, errs := foldBatch(b, base, partitions, limits)
+	records, errs = appendRecords(records, errs, base, folded)
+
+	if baseTS, ok := restampable(b, base, partitions, folded); ok {
+		for _, ivl := range intervals[1:] {
+			ts := modelpb.FromTime(baseTS.Truncate(ivl))
+			for _, f := range folded {
+				restampServices(f.proto, ts)
+			}
+			records, errs = appendRecords(records, errs, ivl, folded)
+		}
+		return records, errs
+	}
+
+	for _, ivl := range intervals[1:] {
+		f, ferrs := foldBatch(b, ivl, partitions, limits)
+		errs = append(errs, ferrs...)
+		records, errs = appendRecords(records, errs, ivl, f)
+	}
+	return records, errs
+}
+
+// preAggregateSingle folds a one-event batch, skipping the merger entirely.
+func preAggregateSingle(
+	e *modelpb.APMEvent,
+	intervals []time.Duration,
+	partitions uint16,
+	records []preAggregatedRecord,
+) ([]preAggregatedRecord, []error) {
+	var errs []error
+	baseTS := modelpb.ToTime(e.GetTimestamp()).Truncate(intervals[0])
+	err := EventToCombinedMetrics(e, CombinedMetricsKey{Interval: intervals[0]}, partitions, func(
+		k CombinedMetricsKey,
+		cm *aggregationpb.CombinedMetrics,
+	) error {
+		for _, ivl := range intervals {
+			// cm is reused across partitions, so stamp unconditionally rather
+			// than relying on the timestamp it arrives with.
+			restampServices(cm, modelpb.FromTime(baseTS.Truncate(ivl)))
+			data, err := cm.MarshalVT()
+			if err != nil {
+				return fmt.Errorf("failed to marshal combined metrics: %w", err)
+			}
+			records = append(records, preAggregatedRecord{
+				interval:    ivl,
+				partitionID: k.PartitionID,
+				data:        data,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		errs = append(errs, fmt.Errorf("failed to aggregate combined metrics: %w", err))
+	}
+	return records, errs
+}
+
+// foldedPartition is one partition's worth of a folded batch, in both the
+// merger's form and the protobuf form that is marshaled into a record.
+type foldedPartition struct {
+	merger *combinedMetricsMerger
+	proto  *aggregationpb.CombinedMetrics
+}
+
+// foldBatch merges every event of b into one CombinedMetrics per partition,
+// using the same merger Pebble applies when it merges the record on read.
+func foldBatch(
+	b *modelpb.Batch,
+	ivl time.Duration,
+	partitions uint16,
+	limits Limits,
+) (map[uint16]*foldedPartition, []error) {
+	var errs []error
+	folded := make(map[uint16]*foldedPartition, partitions)
+	key := CombinedMetricsKey{Interval: ivl}
+	for _, e := range *b {
+		err := EventToCombinedMetrics(e, key, partitions, func(
 			k CombinedMetricsKey,
 			cm *aggregationpb.CombinedMetrics,
 		) error {
-			for _, ivl := range intervals {
-				// cm is reused across partitions, so stamp unconditionally
-				// rather than relying on the timestamp it arrives with.
-				restampServices(cm, modelpb.FromTime(baseTS.Truncate(ivl)))
-				data, err := cm.MarshalVT()
-				if err != nil {
-					return fmt.Errorf("failed to marshal combined metrics: %w", err)
-				}
-				records = append(records, preAggregatedRecord{
-					interval:    ivl,
-					partitionID: k.PartitionID,
-					data:        data,
-				})
+			f, ok := folded[k.PartitionID]
+			if !ok {
+				f = &foldedPartition{merger: &combinedMetricsMerger{
+					limits:      limits,
+					constraints: newConstraints(limits),
+				}}
+				folded[k.PartitionID] = f
 			}
+			// merge deep copies anything it retains, so it does not violate
+			// the EventToCombinedMetrics callback contract.
+			f.merger.merge(cm)
 			return nil
 		})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to aggregate combined metrics: %w", err))
 		}
-		return records, errs
 	}
-
-	// When every event shares one base-interval bucket, the larger intervals
-	// differ from the base interval only in the service key timestamp, so the
-	// fold can be done once and re-stamped. validateCfg guarantees every
-	// interval is a multiple of intervals[0], which makes truncating the
-	// already truncated base timestamp exact.
-	//
-	// This is limited to a single partition: the partition of a metric is
-	// derived from a hash of the service key, which carries the timestamp, so
-	// with more than one partition a different interval can place the same
-	// metric in a different partition.
-	var (
-		baseTS     time.Time
-		sameBucket bool
-	)
-	if partitions == 1 {
-		baseTS, sameBucket = batchBucket(b, base)
+	for _, f := range folded {
+		f.proto = f.merger.metrics.ToProto()
 	}
-	var reusable map[uint16]*aggregationpb.CombinedMetrics
+	return folded, errs
+}
 
-	for i, ivl := range intervals {
-		if i > 0 && reusable != nil {
-			for partID, cm := range reusable {
-				restampServices(cm, modelpb.FromTime(baseTS.Truncate(ivl)))
-				data, err := cm.MarshalVT()
-				if err != nil {
-					errs = append(errs, fmt.Errorf("failed to marshal combined metrics: %w", err))
-					continue
-				}
-				records = append(records, preAggregatedRecord{
-					interval:    ivl,
-					partitionID: partID,
-					data:        data,
-				})
-			}
+// appendRecords marshals one record per partition for ivl.
+func appendRecords(
+	records []preAggregatedRecord,
+	errs []error,
+	ivl time.Duration,
+	folded map[uint16]*foldedPartition,
+) ([]preAggregatedRecord, []error) {
+	for partID, f := range folded {
+		data, err := f.proto.MarshalVT()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to marshal combined metrics: %w", err))
 			continue
 		}
-
-		mergers := make(map[uint16]*combinedMetricsMerger, partitions)
-		unpartitionedKey := CombinedMetricsKey{Interval: ivl}
-		for _, e := range *b {
-			err := EventToCombinedMetrics(e, unpartitionedKey, partitions, func(
-				k CombinedMetricsKey,
-				cm *aggregationpb.CombinedMetrics,
-			) error {
-				m, ok := mergers[k.PartitionID]
-				if !ok {
-					m = &combinedMetricsMerger{
-						limits:      limits,
-						constraints: newConstraints(limits),
-					}
-					mergers[k.PartitionID] = m
-				}
-				// merge deep copies anything it retains, so it does not
-				// violate the EventToCombinedMetrics callback contract.
-				m.merge(cm)
-				return nil
-			})
-			if err != nil {
-				errs = append(errs, fmt.Errorf("failed to aggregate combined metrics: %w", err))
-			}
-		}
-
-		canReuse := i == 0 && sameBucket
-		folded := make(map[uint16]*aggregationpb.CombinedMetrics, len(mergers))
-		for partID, m := range mergers {
-			cm := m.metrics.ToProto()
-			data, err := cm.MarshalVT()
-			if err != nil {
-				errs = append(errs, fmt.Errorf("failed to marshal combined metrics: %w", err))
-				canReuse = false
-				continue
-			}
-			records = append(records, preAggregatedRecord{
-				interval:    ivl,
-				partitionID: partID,
-				data:        data,
-			})
-			// Overflow estimators hash the service key, which carries the
-			// timestamp, so an overflowed fold cannot be re-stamped.
-			if mergerOverflowed(m) {
-				canReuse = false
-			}
-			folded[partID] = cm
-		}
-		if canReuse {
-			reusable = folded
-		}
+		records = append(records, preAggregatedRecord{
+			interval:    ivl,
+			partitionID: partID,
+			data:        data,
+		})
 	}
 	return records, errs
 }
 
-// batchBucket reports the base-interval bucket shared by every event in b,
-// and whether there is exactly one such bucket.
-func batchBucket(b *modelpb.Batch, base time.Duration) (time.Time, bool) {
-	var (
-		first time.Time
-		set   bool
-	)
-	for _, e := range *b {
+// restampable reports the shared base-interval bucket of b, and whether the
+// base fold can be re-stamped for the larger intervals rather than redone.
+//
+// Re-stamping is sound only when all three hold:
+//
+//   - every event shares one base-interval bucket, so one fold covers them;
+//   - there is a single partition, because the partition of a metric is
+//     derived from a hash of the service key, which carries the timestamp, so
+//     another interval can otherwise place a metric in another partition;
+//   - nothing overflowed, because the overflow estimators hash that same key.
+//
+// validateCfg guarantees every interval is a multiple of intervals[0], which
+// makes truncating an already truncated timestamp exact.
+func restampable(
+	b *modelpb.Batch,
+	base time.Duration,
+	partitions uint16,
+	folded map[uint16]*foldedPartition,
+) (time.Time, bool) {
+	if partitions != 1 {
+		return time.Time{}, false
+	}
+	for _, f := range folded {
+		if f.merger.metrics.overflowed() {
+			return time.Time{}, false
+		}
+	}
+	var first time.Time
+	for i, e := range *b {
 		t := modelpb.ToTime(e.GetTimestamp()).Truncate(base)
-		if !set {
-			first, set = t, true
+		if i == 0 {
+			first = t
 			continue
 		}
 		if !t.Equal(first) {
 			return time.Time{}, false
 		}
 	}
-	return first, set
+	return first, true
 }
 
 // restampServices rewrites the service key timestamp of every service in cm.
@@ -209,28 +242,4 @@ func restampServices(cm *aggregationpb.CombinedMetrics, ts uint64) {
 			ksm.Key.Timestamp = ts
 		}
 	}
-}
-
-// mergerOverflowed reports whether the fold overflowed any bucket. It reads
-// the merger's own representation rather than its protobuf form, because
-// overflow.ToProto always returns a non-nil message.
-func mergerOverflowed(m *combinedMetricsMerger) bool {
-	if m.metrics.OverflowServicesEstimator != nil {
-		return true
-	}
-	if overflowed(&m.metrics.OverflowServices) {
-		return true
-	}
-	for _, svc := range m.metrics.Services {
-		if overflowed(&svc.OverflowGroups) {
-			return true
-		}
-	}
-	return false
-}
-
-func overflowed(o *overflow) bool {
-	return !o.OverflowTransaction.Empty() ||
-		!o.OverflowServiceTransaction.Empty() ||
-		!o.OverflowSpan.Empty()
 }
