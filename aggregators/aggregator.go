@@ -146,6 +146,18 @@ func (a *Aggregator) AggregateBatch(
 	id [16]byte,
 	b *modelpb.Batch,
 ) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.closed:
+		return ErrAggregatorClosed
+	default:
+	}
+
+	// Convert and fold the batch before taking a.mu. This is the bulk of the
+	// per-batch CPU and it reads no aggregator state.
+	records, errs := preAggregateBatch(b, a.cfg.AggregationIntervals, a.cfg.Partitions)
+
 	cmIDAttrs := a.cfg.CombinedMetricsIDToKVs(id)
 
 	a.mu.Lock()
@@ -159,23 +171,21 @@ func (a *Aggregator) AggregateBatch(
 	default:
 	}
 
-	var (
-		errs                    []error
-		successBytes, failBytes int64
-	)
+	var successBytes, failBytes int64
 	cmk := CombinedMetricsKey{ID: id}
-	for _, ivl := range a.cfg.AggregationIntervals {
-		cmk.ProcessingTime = a.processingTime.Truncate(ivl)
-		cmk.Interval = ivl
-		for _, e := range *b {
-			bytesIn, err := a.aggregateAPMEvent(ctx, cmk, e)
-			if err != nil {
-				errs = append(errs, err)
-				failBytes += int64(bytesIn)
-			} else {
-				successBytes += int64(bytesIn)
-			}
+	for _, rec := range records {
+		cmk.Interval = rec.interval
+		cmk.ProcessingTime = a.processingTime.Truncate(rec.interval)
+		cmk.PartitionID = rec.partitionID
+		bytesIn, err := a.aggregateEncoded(cmk, rec.data)
+		if err != nil {
+			errs = append(errs, err)
+			failBytes += int64(bytesIn)
+		} else {
+			successBytes += int64(bytesIn)
 		}
+	}
+	for _, ivl := range a.cfg.AggregationIntervals {
 		a.cachedEvents.add(ivl, id, float64(len(*b)))
 	}
 
@@ -369,22 +379,37 @@ func (a *Aggregator) Close(ctx context.Context) error {
 	return nil
 }
 
-func (a *Aggregator) aggregateAPMEvent(
-	ctx context.Context,
-	cmk CombinedMetricsKey,
-	e *modelpb.APMEvent,
-) (int, error) {
-	var totalBytesIn int
-	aggregateFunc := func(k CombinedMetricsKey, m *aggregationpb.CombinedMetrics) error {
-		bytesIn, err := a.aggregate(ctx, k, m)
-		totalBytesIn += bytesIn
-		return err
+// aggregateEncoded writes an already marshaled CombinedMetrics for cmk to the
+// active Pebble batch and returns the number of bytes written.
+//
+// Must be called while holding a.mu.
+func (a *Aggregator) aggregateEncoded(cmk CombinedMetricsKey, data []byte) (int, error) {
+	if a.batch == nil {
+		// Batch is backed by a sync pool. After each commit we will release the batch
+		// back to the pool by calling Batch#Close and subsequently acquire a new batch.
+		a.batch = a.newBatch()
 	}
-	err := EventToCombinedMetrics(e, cmk, a.cfg.Partitions, aggregateFunc)
-	if err != nil {
-		return 0, fmt.Errorf("failed to aggregate combined metrics: %w", err)
+
+	op := a.batch.MergeDeferred(cmk.SizeBinary(), len(data))
+	if err := cmk.MarshalBinaryToSizedBuffer(op.Key); err != nil {
+		return 0, fmt.Errorf("failed to marshal combined metrics key: %w", err)
 	}
-	return totalBytesIn, nil
+	copy(op.Value, data)
+	if err := op.Finish(); err != nil {
+		return 0, fmt.Errorf("failed to finalize merge operation: %w", err)
+	}
+
+	bytesIn := len(data)
+	if a.batch.Len() >= dbCommitThresholdBytes {
+		if err := a.batch.Commit(a.writeOptions); err != nil {
+			return bytesIn, fmt.Errorf("failed to commit pebble batch: %w", err)
+		}
+		if err := a.batch.Close(); err != nil {
+			return bytesIn, fmt.Errorf("failed to close pebble batch: %w", err)
+		}
+		a.batch = nil
+	}
+	return bytesIn, nil
 }
 
 // aggregate aggregates combined metrics for a given key and returns
