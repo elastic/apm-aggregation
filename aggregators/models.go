@@ -167,29 +167,6 @@ func (o *overflowTransaction) MergeOverflow(from *overflowTransaction) {
 	}
 }
 
-// overflowed reports whether any bucket of cm overflowed into "_other".
-func (cm *combinedMetrics) overflowed() bool {
-	if cm.OverflowServicesEstimator != nil {
-		return true
-	}
-	if cm.OverflowServices.overflowed() {
-		return true
-	}
-	for _, svc := range cm.Services {
-		if svc.OverflowGroups.overflowed() {
-			return true
-		}
-	}
-	return false
-}
-
-// overflowed reports whether any of the three group buckets overflowed.
-func (o *overflow) overflowed() bool {
-	return !o.OverflowTransaction.Empty() ||
-		!o.OverflowServiceTransaction.Empty() ||
-		!o.OverflowSpan.Empty()
-}
-
 func (o *overflowTransaction) Empty() bool {
 	return o.Estimator == nil
 }

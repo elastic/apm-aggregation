@@ -19,6 +19,7 @@ package aggregators
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/elastic/apm-aggregation/aggregationpb"
@@ -41,10 +42,9 @@ type preAggregatedRecord struct {
 //
 // It holds no aggregator lock. Conversion reads only immutable configuration
 // and the events themselves, never Aggregator.processingTime, so concurrent
-// callers cannot observe each other. The limits are applied here as well as
-// again by combinedMetricsMerger when Pebble merges the record, which is
-// sound: overflow is itself a merge into the "_other" bucket, so folding a
-// subset first and merging the result yields the same aggregate.
+// callers cannot observe each other. The limits are left to the merge that
+// Pebble runs on the record, which is the only place they can be applied
+// against the accumulated state; see foldLimits.
 //
 // Every interval produces the same metrics under a different service key
 // timestamp whenever re-stamping cannot change the result; see restampable.
@@ -54,7 +54,6 @@ func preAggregateBatch(
 	b *modelpb.Batch,
 	intervals []time.Duration,
 	partitions uint16,
-	limits Limits,
 ) ([]preAggregatedRecord, []error) {
 	if len(*b) == 0 {
 		return nil, nil
@@ -69,10 +68,10 @@ func preAggregateBatch(
 		return preAggregateSingle((*b)[0], intervals, partitions, records)
 	}
 
-	folded, errs := foldBatch(b, base, partitions, limits)
+	folded, errs := foldBatch(b, base, partitions)
 	records, errs = appendRecords(records, errs, base, folded)
 
-	if baseTS, ok := restampable(b, base, partitions, folded); ok {
+	if baseTS, ok := restampable(b, base, partitions); ok {
 		for _, ivl := range intervals[1:] {
 			ts := modelpb.FromTime(baseTS.Truncate(ivl))
 			for _, f := range folded {
@@ -84,7 +83,7 @@ func preAggregateBatch(
 	}
 
 	for _, ivl := range intervals[1:] {
-		f, ferrs := foldBatch(b, ivl, partitions, limits)
+		f, ferrs := foldBatch(b, ivl, partitions)
 		errs = append(errs, ferrs...)
 		records, errs = appendRecords(records, errs, ivl, f)
 	}
@@ -133,13 +132,27 @@ type foldedPartition struct {
 	proto  *aggregationpb.CombinedMetrics
 }
 
+// foldLimits lets a fold keep every distinct key of its batch. A fold is a
+// compression of one batch, not a view of the aggregate, so it must not
+// decide what overflows: a batch that exceeded a limit on its own would push
+// services into "_other" that the store holds by name, and the merge keeps
+// them there. The keys of one batch bound the result.
+var foldLimits = Limits{
+	MaxServices:                           math.MaxInt,
+	MaxTransactionGroups:                  math.MaxInt,
+	MaxTransactionGroupsPerService:        math.MaxInt,
+	MaxServiceTransactionGroups:           math.MaxInt,
+	MaxServiceTransactionGroupsPerService: math.MaxInt,
+	MaxSpanGroups:                         math.MaxInt,
+	MaxSpanGroupsPerService:               math.MaxInt,
+}
+
 // foldBatch merges every event of b into one CombinedMetrics per partition,
 // using the same merger Pebble applies when it merges the record on read.
 func foldBatch(
 	b *modelpb.Batch,
 	ivl time.Duration,
 	partitions uint16,
-	limits Limits,
 ) (map[uint16]*foldedPartition, []error) {
 	var errs []error
 	folded := make(map[uint16]*foldedPartition, partitions)
@@ -152,8 +165,8 @@ func foldBatch(
 			f, ok := folded[k.PartitionID]
 			if !ok {
 				f = &foldedPartition{merger: &combinedMetricsMerger{
-					limits:      limits,
-					constraints: newConstraints(limits),
+					limits:      foldLimits,
+					constraints: newConstraints(foldLimits),
 				}}
 				folded[k.PartitionID] = f
 			}
@@ -204,6 +217,7 @@ func appendRecords(
 //     derived from a hash of the service key, which carries the timestamp, so
 //     another interval can otherwise place a metric in another partition;
 //   - nothing overflowed, because the overflow estimators hash that same key.
+//     A fold applies foldLimits, so this holds by construction.
 //
 // validateCfg guarantees every interval is a multiple of intervals[0], which
 // makes truncating an already truncated timestamp exact.
@@ -211,15 +225,9 @@ func restampable(
 	b *modelpb.Batch,
 	base time.Duration,
 	partitions uint16,
-	folded map[uint16]*foldedPartition,
 ) (time.Time, bool) {
 	if partitions != 1 {
 		return time.Time{}, false
-	}
-	for _, f := range folded {
-		if f.merger.metrics.overflowed() {
-			return time.Time{}, false
-		}
 	}
 	var first time.Time
 	for i, e := range *b {

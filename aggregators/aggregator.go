@@ -156,9 +156,7 @@ func (a *Aggregator) AggregateBatch(
 
 	// Convert and fold the batch before taking a.mu. This is the bulk of the
 	// per-batch CPU and it reads no aggregator state.
-	records, errs := preAggregateBatch(
-		b, a.cfg.AggregationIntervals, a.cfg.Partitions, a.cfg.Limits,
-	)
+	records, errs := preAggregateBatch(b, a.cfg.AggregationIntervals, a.cfg.Partitions)
 
 	cmIDAttrs := a.cfg.CombinedMetricsIDToKVs(id)
 
