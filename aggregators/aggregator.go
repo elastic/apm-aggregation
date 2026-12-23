@@ -31,18 +31,18 @@ const (
 )
 
 const (
-	// Pebble starts a batch at 1KB and grows it by reallocating, and it
-	// returns a batch to its pool only if the buffer is at most 1MB. Every
-	// batch here is grown to dbCommitThresholdBytes, so with the defaults
-	// each batch is reallocated repeatedly on the way up and then dropped
-	// instead of reused.
+	// Pebble starts a batch at 1KB and doubles its buffer to grow it. Every
+	// batch here is filled to dbCommitThresholdBytes, so with the default it
+	// is reallocated and copied about fourteen times on the way up, for more
+	// than three times the final size in allocated bytes.
 	//
-	// Start batches large enough to avoid most of that growth, and retain
-	// buffers above the commit threshold so they are pooled. The aggregator
-	// holds one pending batch plus any that are committing, so the retained
-	// memory is bounded by write concurrency.
-	batchInitialSizeBytes     = 1 << 20 // 1MB
-	batchMaxRetainedSizeBytes = 1 << 24 // 16MB
+	// Starting above the commit threshold makes that one allocation. Pebble's
+	// batch pool does not avoid it: the pool is cleared on every GC, and a
+	// batch spans many GC cycles before it fills, so each batch starts from a
+	// fresh buffer. The aggregator holds one pending batch plus any that are
+	// committing, so the memory is bounded by write concurrency.
+	batchInitialSizeBytes     = 16 << 20 // 16MB
+	batchMaxRetainedSizeBytes = 32 << 20 // 32MB
 )
 
 // newBatch returns a Pebble batch sized for the commit threshold.
