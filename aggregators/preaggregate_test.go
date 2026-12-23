@@ -614,3 +614,105 @@ func namedCounts(cm *aggregationpb.CombinedMetrics) map[string]float64 {
 	}
 	return out
 }
+
+// TestNewestFirstDisplacement reproduces the order compaction uses: the
+// merger is seeded with the newest operand and older ones arrive through
+// MergeOlder, the stored value last. It compares the operand run a batch
+// produces when folded against the one it produces per event.
+func TestNewestFirstDisplacement(t *testing.T) {
+	ts := time.Date(2026, 12, 22, 10, 7, 30, 0, time.UTC)
+	ivl := time.Minute
+	limits := Limits{
+		MaxServices:                           8,
+		MaxTransactionGroups:                  100,
+		MaxTransactionGroupsPerService:        100,
+		MaxServiceTransactionGroups:           100,
+		MaxServiceTransactionGroupsPerService: 100,
+		MaxSpanGroups:                         100,
+		MaxSpanGroupsPerService:               100,
+	}
+	newMerger := func() *combinedMetricsMerger {
+		return &combinedMetricsMerger{limits: limits, constraints: newConstraints(limits)}
+	}
+	established := []string{"old-0", "old-1", "old-2", "old-3"}
+
+	// The stored value: four services the aggregator has held for a while.
+	storedValue := func() *aggregationpb.CombinedMetrics {
+		m := newMerger()
+		for _, s := range established {
+			require.NoError(t, EventToCombinedMetrics(
+				txnEvent(ts, s, "tx"), CombinedMetricsKey{Interval: ivl}, 1,
+				func(_ CombinedMetricsKey, cm *aggregationpb.CombinedMetrics) error {
+					m.merge(cm)
+					return nil
+				}))
+		}
+		return m.metrics.ToProto()
+	}
+
+	// Two newer batches, three new services each.
+	batch := func(tag string) modelpb.Batch {
+		var b modelpb.Batch
+		for i := 0; i < 3; i++ {
+			b = append(b, txnEvent(ts, fmt.Sprintf("new-%s%d", tag, i), "tx"))
+		}
+		return b
+	}
+	newer, older := batch("n"), batch("o")
+
+	// operands, newest first.
+	foldOperands := func() []*aggregationpb.CombinedMetrics {
+		var out []*aggregationpb.CombinedMetrics
+		for _, b := range []modelpb.Batch{newer, older} {
+			bb := b
+			records, errs := preAggregateBatch(&bb, []time.Duration{ivl}, 1)
+			require.Empty(t, errs)
+			require.Len(t, records, 1)
+			var cm aggregationpb.CombinedMetrics
+			require.NoError(t, cm.UnmarshalVT(records[0].data))
+			out = append(out, &cm)
+		}
+		return append(out, storedValue())
+	}
+	eventOperands := func() []*aggregationpb.CombinedMetrics {
+		var out []*aggregationpb.CombinedMetrics
+		for _, b := range []modelpb.Batch{newer, older} {
+			for i := len(b) - 1; i >= 0; i-- { // newest event of the batch first
+				require.NoError(t, EventToCombinedMetrics(
+					b[i], CombinedMetricsKey{Interval: ivl}, 1,
+					func(_ CombinedMetricsKey, cm *aggregationpb.CombinedMetrics) error {
+						out = append(out, cm.CloneVT())
+						return nil
+					}))
+			}
+		}
+		return append(out, storedValue())
+	}
+
+	run := func(ops []*aggregationpb.CombinedMetrics) (kept []string, total int) {
+		m := newMerger()
+		for _, op := range ops { // seed then MergeOlder, in this order
+			m.merge(op)
+		}
+		pb := m.metrics.ToProto()
+		named := make(map[string]struct{})
+		for _, ksm := range pb.GetServiceMetrics() {
+			named[ksm.GetKey().GetServiceName()] = struct{}{}
+		}
+		for _, s := range established {
+			if _, ok := named[s]; ok {
+				kept = append(kept, s)
+			}
+		}
+		return kept, len(pb.GetServiceMetrics())
+	}
+
+	for i := 0; i < 5; i++ {
+		fKept, fNamed := run(foldOperands())
+		eKept, eNamed := run(eventOperands())
+		t.Logf("run %d | fold: kept %d of 4 established %v (named %d) | per-event: kept %d %v (named %d)",
+			i, len(fKept), fKept, fNamed, len(eKept), eKept, eNamed)
+		require.Equal(t, len(eKept), len(fKept),
+			"folding must not displace more established services than the per-event run")
+	}
+}
