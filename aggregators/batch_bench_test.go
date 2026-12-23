@@ -22,18 +22,21 @@ type benchBatchConfig struct {
 	services   int
 	txnGroups  int
 	spanGroups int
-	sameBucket bool
-	partitions uint16
-	intervals  []time.Duration
+	// spreadTimestamps gives every event its own timestamp, so no two share
+	// a base-interval truncation. Events of one batch normally arrive within
+	// milliseconds of each other and share one; backfill does not.
+	spreadTimestamps bool
+	partitions       uint16
+	intervals        []time.Duration
 }
 
 func (c benchBatchConfig) name() string {
-	bucket := "spread"
-	if c.sameBucket {
-		bucket = "sameBucket"
+	ts := "sameTimestamp"
+	if c.spreadTimestamps {
+		ts = "spreadTimestamps"
 	}
 	return fmt.Sprintf("events=%d/svc=%d/txn=%d/span=%d/%s/parts=%d",
-		c.events, c.services, c.txnGroups, c.spanGroups, bucket, c.partitions)
+		c.events, c.services, c.txnGroups, c.spanGroups, ts, c.partitions)
 }
 
 // newBenchBatch builds a batch of c.events events spread over c.services
@@ -43,9 +46,9 @@ func newBenchBatch(c benchBatchConfig) *modelpb.Batch {
 	batch := make(modelpb.Batch, 0, c.events)
 	for i := 0; i < c.events; i++ {
 		ts := base
-		if !c.sameBucket {
-			// Spread across base-interval buckets so per-interval conversion
-			// cannot be shared.
+		if c.spreadTimestamps {
+			// A minute apart, so no two events truncate to the same
+			// base interval and every interval has to be folded separately.
 			ts = base.Add(time.Duration(i) * time.Minute)
 		}
 		svc := &modelpb.Service{
@@ -90,10 +93,10 @@ func newBenchBatch(c benchBatchConfig) *modelpb.Batch {
 func benchBatchConfigs() []benchBatchConfig {
 	ivls := []time.Duration{time.Minute, 10 * time.Minute, time.Hour}
 	return []benchBatchConfig{
-		{events: 200, services: 5, txnGroups: 20, spanGroups: 20, sameBucket: true, partitions: 1, intervals: ivls},
-		{events: 200, services: 5, txnGroups: 20, spanGroups: 20, sameBucket: false, partitions: 1, intervals: ivls},
-		{events: 200, services: 5, txnGroups: 20, spanGroups: 20, sameBucket: true, partitions: 4, intervals: ivls},
-		{events: 1000, services: 20, txnGroups: 50, spanGroups: 50, sameBucket: true, partitions: 1, intervals: ivls},
+		{events: 200, services: 5, txnGroups: 20, spanGroups: 20, partitions: 1, intervals: ivls},
+		{events: 200, services: 5, txnGroups: 20, spanGroups: 20, spreadTimestamps: true, partitions: 1, intervals: ivls},
+		{events: 200, services: 5, txnGroups: 20, spanGroups: 20, partitions: 4, intervals: ivls},
+		{events: 1000, services: 20, txnGroups: 50, spanGroups: 50, partitions: 1, intervals: ivls},
 	}
 }
 
@@ -101,6 +104,10 @@ func newBenchAggregator(tb testing.TB, c benchBatchConfig) *Aggregator {
 	return newTestAggregator(tb,
 		WithAggregationIntervals(c.intervals),
 		WithPartitions(c.partitions),
+		// apm-server runs the aggregator in memory, which also disables the
+		// WAL and commits with NoSync. On disk these benchmarks would spend
+		// their time in fsync instead of in the code under test.
+		WithInMemory(true),
 	)
 }
 
